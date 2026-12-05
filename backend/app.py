@@ -1,6 +1,8 @@
 import os
 import uuid
+import heapq
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -27,7 +29,223 @@ def get_connection():
         yield connection
     finally:
         connection.close()
+    
+def calculate_static_priority(job):
+    return (
+        int(job["severity_rank"]) * 40
+        + min((float(job["parts_wait_hours"]) / 24) * 25, 25)
+        + (10 if job["parts_ready"] else 0)
+        + (20 if job["timeout_flag"] else 0)
+        + (5 if job["rework_flag"] else 0)
+    )
 
+
+def simulate_schedule(jobs, strategy, technician_count=80):
+    if not jobs:
+        return []
+
+    jobs = sorted(
+        jobs,
+        key=lambda job: job["opened_at"]
+    )
+
+    pending_jobs = []
+    technician_queue = []
+    results = []
+
+    first_arrival = jobs[0]["opened_at"]
+
+    for technician_id in range(technician_count):
+        heapq.heappush(
+            technician_queue,
+            (first_arrival, technician_id)
+        )
+
+    job_index = 0
+    sequence = 0
+    current_time = first_arrival
+
+    while job_index < len(jobs) or pending_jobs:
+
+        next_technician_time = technician_queue[0][0]
+
+        if job_index < len(jobs):
+            next_arrival = jobs[job_index]["opened_at"]
+        else:
+            next_arrival = None
+
+        if not pending_jobs:
+            current_time = max(
+                current_time,
+                next_arrival
+            )
+        elif (
+            next_arrival is not None
+            and next_arrival < next_technician_time
+        ):
+            current_time = next_arrival
+        else:
+            current_time = next_technician_time
+
+        while (
+            job_index < len(jobs)
+            and jobs[job_index]["opened_at"] <= current_time
+        ):
+            job = jobs[job_index]
+
+            if strategy == "fifo":
+                priority_key = (
+                    job["opened_at"],
+                    sequence,
+                    job
+                )
+
+            elif strategy == "weighted_priority":
+                priority_key = (
+                    -calculate_static_priority(job),
+                    job["opened_at"],
+                    sequence,
+                    job
+                )
+
+            else:
+                raise ValueError(
+                    f"Unsupported strategy: {strategy}"
+                )
+
+            heapq.heappush(
+                pending_jobs,
+                priority_key
+            )
+
+            job_index += 1
+            sequence += 1
+
+        technician_available_time, technician_id = (
+            heapq.heappop(technician_queue)
+        )
+
+        if not pending_jobs:
+            heapq.heappush(
+                technician_queue,
+                (technician_available_time, technician_id)
+            )
+            continue
+
+        selected = heapq.heappop(pending_jobs)[-1]
+        
+        is_priority = (
+            int(selected["severity_rank"]) >= 4
+            or selected["timeout_flag"]
+            or selected["rework_flag"]
+        )
+
+        start_time = max(
+            technician_available_time,
+            selected["opened_at"]
+        )
+
+        completion_time = start_time + timedelta(
+            hours=float(selected["process_hours"])
+        )
+
+        wait_hours = (
+            start_time - selected["opened_at"]
+        ).total_seconds() / 3600
+
+        turnaround_hours = (
+            completion_time - selected["opened_at"]
+        ).total_seconds() / 3600
+
+        has_due_date = selected["promised_at"] is not None
+        tardiness_hours = 0
+
+        if has_due_date:
+            tardiness_hours = max(
+                (
+                    completion_time - selected["promised_at"]
+                ).total_seconds() / 3600,
+                0
+            )
+
+        results.append({
+            
+            "work_order_id": selected["work_order_id"],
+            "technician_id": technician_id,
+            "severity_rank": int(selected["severity_rank"]),
+            "is_priority": is_priority,
+            "wait_hours": wait_hours,
+            "turnaround_hours": turnaround_hours,
+            "tardiness_hours": tardiness_hours,
+            "has_due_date": has_due_date,
+            "completed_on_time": (
+                has_due_date and tardiness_hours == 0
+            )
+        })
+
+        heapq.heappush(
+            technician_queue,
+            (completion_time, technician_id)
+        )
+
+    return results
+
+def summarize_schedule(results):
+    if not results:
+        return {
+            "work_orders": 0,
+            "average_wait_hours": 0,
+            "average_turnaround_hours": 0,
+            "average_tardiness_hours": 0,
+            "on_time_percentage": None
+        }
+
+    due_orders = [
+        result for result in results
+        if result["has_due_date"]
+    ]
+
+    on_time_count = sum(
+        1 for result in due_orders
+        if result["completed_on_time"]
+    )
+
+    priority_orders = [
+        result for result in results
+        if result["is_priority"]
+    ]
+
+    return {
+        "work_orders": len(results),
+        "average_wait_hours": round(
+            sum(r["wait_hours"] for r in results) / len(results),
+            2
+        ),
+        "average_turnaround_hours": round(
+            sum(r["turnaround_hours"] for r in results) / len(results),
+            2
+        ),
+        "average_tardiness_hours": round(
+            sum(r["tardiness_hours"] for r in due_orders)
+            / len(due_orders),
+            2
+        ) if due_orders else 0,
+        "on_time_percentage": round(
+            (on_time_count / len(due_orders)) * 100,
+            2
+        ) if due_orders else None,
+        "priority_work_orders": len(priority_orders),
+        "priority_average_wait_hours": round(
+            sum(r["wait_hours"] for r in priority_orders)
+            / len(priority_orders),
+            2
+        ) if priority_orders else 0,
+        "priority_average_turnaround_hours": round(
+            sum(r["turnaround_hours"] for r in priority_orders)
+            / len(priority_orders),
+            2
+        ) if priority_orders else 0
+    }
 
 @app.get("/api/health")
 def health_check():
@@ -90,6 +308,101 @@ def dashboard():
     except Exception as error:
         return jsonify({"error": "Unable to load dashboard", "message": str(error)}), 500
 
+@app.get("/api/scheduling/priority-queue")
+def priority_queue():
+    limit = min(max(request.args.get("limit", 100, type=int), 1), 500)
+    
+    sql = """
+        SELECT *
+        FROM auto_repair.priority_work_order_queue
+        ORDER BY priority_score DESC, opened_at ASC
+        LIMIT %s;
+    """
+    
+    try:
+        with get_connection() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(sql, (limit,))
+                queue = cursor.fetchall()
+                
+        return jsonify({
+            "algorithm": "weighted_priority_queue",
+            "count": len(queue),
+            "data": queue
+        })
+        
+    except Exception as error:
+        return jsonify({
+            "error": "Unable to calculate priority queue",
+            "message": str(error)
+        }), 500
+        
+@app.get("/api/scheduling/compare")
+def compare_scheduling_strategies():
+    sql = """
+        SELECT
+            wo.work_order_id,
+            wo.opened_at,
+            wo.promised_at,
+            wo.process_hours,
+            wo.parts_wait_hours,
+            wo.parts_ready,
+            wo.timeout_flag,
+            wo.rework_flag,
+            COALESCE(MAX(fl.severity_rank), 1) AS severity_rank
+        FROM auto_repair.work_order wo
+        LEFT JOIN auto_repair.work_order_fault wof
+            ON wof.work_order_id = wo.work_order_id
+        LEFT JOIN auto_repair.fault_level fl
+            ON fl.fault_level_id = wof.fault_level_id
+        WHERE wo.completed_at IS NOT NULL
+          AND wo.process_hours IS NOT NULL
+          AND wo.process_hours > 0
+        GROUP BY
+            wo.work_order_id,
+            wo.opened_at,
+            wo.promised_at,
+            wo.process_hours,
+            wo.parts_wait_hours,
+            wo.parts_ready,
+            wo.timeout_flag,
+            wo.rework_flag
+        ORDER BY wo.opened_at
+    """
+
+    try:
+        with get_connection() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(sql)
+                jobs = cursor.fetchall()
+                
+        strategies = {
+            "fifo": "First In, First Out",
+            "weighted_priority": "Weighted Priority Queue"
+        }
+
+        comparison = {}
+
+        for strategy_key, strategy_name in strategies.items():
+            results = simulate_schedule(jobs, 
+                strategy_key,
+                technician_count=80
+            )
+            comparison[strategy_key] = {
+                "name": strategy_name,
+                "metrics": summarize_schedule(results)
+            }
+
+        return jsonify({
+            "dataset_size": len(jobs),
+            "comparison": comparison
+        })
+
+    except Exception as error:
+        return jsonify({
+            "error": "Unable to compare scheduling strategies",
+            "message": str(error)
+        }), 500
 
 @app.get("/api/work-orders")
 def list_work_orders():

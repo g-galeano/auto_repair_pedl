@@ -35,4 +35,15 @@ python app.py
 - `GET /api/work-orders?peak_only=true`
 - `GET /api/work-orders/WO2023000001`
 - `POST /api/work-orders`
-- `PATCH /api/work-orders/<order_id>/status`
+- `PATCH /api/work-orders/<source_order_id>/status`
+
+## Scheduling Endpoints
+
+### Get Weighted Priority Queue
+
+- `GET /api/scheduling/priority-queue`
+- `GET /api/scheduling/priority-queue?limit=10`
+
+## Compare Scheduling Strategies
+
+- `GET /api/scheduling/compare`
