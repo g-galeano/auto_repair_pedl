@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PEDL</title>
+  <meta name="description" content="Service ticket board and job scheduling for auto repair shops.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23e8590c'/%3E%3Cpath d='M20.5 6.5a6 6 0 0 0-6.7 7.9l-7.4 7.4a2 2 0 0 0 2.9 2.9l7.4-7.4a6 6 0 0 0 7.9-6.7l-3.4 3.4-2.8-.7-.7-2.8z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/" aria-label="PEDL home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 16 16"><path d="M10.5 2.2a3.5 3.5 0 0 0-3.9 4.6L2.3 11.1a1.2 1.2 0 0 0 1.7 1.7l4.3-4.3a3.5 3.5 0 0 0 4.6-3.9l-2 2-1.6-.4-.4-1.6z"/></svg>
+      </span>
+      <span><strong>PEDL</strong></span>
+    </a>
+    <nav id="nav" class="nav" aria-label="Main"></nav>
+    <div class="topbar-right">
+      <span id="conn" class="conn" data-state="unknown"><span class="dot"></span>Connecting…</span>
+      <label class="role">
+        <span class="role-label">Viewing as</span>
+        <select id="role" aria-label="Viewing as"><option value="manager">Manager</option></select>
+      </label>
+      <button id="settings-btn" class="icon-btn" aria-label="Settings" title="Settings"></button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" role="status" hidden></div>
+
+  <main id="view" class="view"></main>
+
+  <!-- Plain scripts, loaded in dependency order (no build step needed). -->
+  <script src="js/config.js"></script>
+  <script src="js/store.js"></script>
+  <script src="js/util.js"></script>
+  <script src="js/api.js"></script>
+  <script src="js/mock.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/charts.js"></script>
+  <script src="js/data.js"></script>
+  <script src="js/views/ticket.js"></script>
+  <script src="js/views/board.js"></script>
+  <script src="js/views/queue.js"></script>
+  <script src="js/views/dashboard.js"></script>
+  <script src="js/views/tickets.js"></script>
+  <script src="js/views/compare.js"></script>
+  <script src="js/views/newTicket.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
