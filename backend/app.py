@@ -313,9 +313,30 @@ def priority_queue():
     limit = min(max(request.args.get("limit", 100, type=int), 1), 500)
     
     sql = """
-        SELECT *
-        FROM auto_repair.priority_work_order_queue
-        ORDER BY priority_score DESC, opened_at ASC
+        SELECT 
+            pq.work_order_id,
+            pq.source_order_id,
+            pq.current_status,
+            pq.opened_at,
+            pq.process_hours,
+            pq.parts_wait_hours,
+            pq.parts_ready,
+            pq.timeout_flag,
+            pq.rework_flag,
+            pq.severity_rank,
+            pq.priority_score,
+            
+            ros.customer_first_name,
+            ros.customer_last_name,
+            ros.brand_name,
+            ros.model_name,
+            ros.model_year,
+            ros.fault_types,
+            ros.fault_levels
+        FROM auto_repair.priority_work_order_queue pq
+        LEFT JOIN auto_repair.repair_order_summary ros
+            ON ros.work_order_id = pq.work_order_id
+        ORDER BY pq.priority_score DESC, pq.opened_at ASC
         LIMIT %s;
     """
     
@@ -404,6 +425,116 @@ def compare_scheduling_strategies():
             "message": str(error)
         }), 500
 
+@app.get("/api/vehicles")
+def list_vehicles():
+    limit = min(max(request.args.get("limit", 25, type=int), 1), 100)
+    offset = max(request.args.get("offset", 0, type=int), 0)
+    
+    sql = """
+        SELECT
+            v.vehicle_id,
+            v.customer_id,
+            p.first_name AS customer_first_name,
+            p.last_name AS customer_last_name,
+            cb.brand_name,
+            cm.model_name,
+            v.model_year,
+            v.vin,
+            v.mileage,
+            v.color
+        FROM auto_repair.vehicle v
+        JOIN auto_repair.customer c
+            ON c.person_id = v.customer_id
+        JOIN auto_repair.person p
+            ON p.person_id = c.person_id
+        JOIN auto_repair.car_model cm
+            ON cm.model_id = v.model_id
+        JOIN auto_repair.car_brand cb
+            ON cb.brand_id = cm.brand_id
+        ORDER BY v.vehicle_id
+        LIMIT %s OFFSET %s;
+    """
+    
+    try:
+        with get_connection() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(sql, (limit, offset))
+                vehicles = cursor.fetchall()
+                
+        return jsonify({
+            "data": vehicles,
+            "limit": limit,
+            "offset": offset
+        })
+        
+    except Exception as error:
+        return jsonify({
+            "error": "Unable to load vehicles",
+            "message": str(error)
+        }), 500
+
+@app.get("/api/reference-data")
+def reference_data():
+    try:
+        with get_connection() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute("""
+                    SELECT fault_type_id, fault_name, description
+                    FROM auto_repair.fault_type
+                    ORDER BY fault_name;
+                """)
+                fault_types = cursor.fetchall()
+
+                cursor.execute("""
+                    SELECT fault_level_id, level_name, severity_rank
+                    FROM auto_repair.fault_level
+                    ORDER BY severity_rank;
+                """)
+                fault_levels = cursor.fetchall()
+
+                cursor.execute("""
+                    SELECT
+                        service_id,
+                        service_name,
+                        description,
+                        standard_labor_hours,
+                        standard_fee
+                    FROM auto_repair.service
+                    WHERE is_active = true
+                    ORDER BY service_name;
+                """)
+                services = cursor.fetchall()
+
+                cursor.execute("""
+                    SELECT
+                        e.person_id AS technician_id,
+                        e.employee_number,
+                        p.first_name,
+                        p.last_name,
+                        tl.level_name AS technician_level
+                    FROM auto_repair.employee e
+                    JOIN auto_repair.person p
+                        ON p.person_id = e.person_id
+                    LEFT JOIN auto_repair.technician_level tl
+                        ON tl.technician_level_id = e.technician_level_id
+                    WHERE e.is_active = true
+                    ORDER BY p.last_name, p.first_name;
+                """)
+                technicians = cursor.fetchall()
+
+        return jsonify({
+            "fault_types": fault_types,
+            "fault_levels": fault_levels,
+            "services": services,
+            "technicians": technicians
+        })
+
+    except Exception as error:
+        return jsonify({
+            "error": "Unable to load reference data",
+            "message": str(error)
+        }), 500
+
 @app.get("/api/work-orders")
 def list_work_orders():
     status = request.args.get("status")
@@ -457,41 +588,81 @@ def list_work_orders():
     except Exception as error:
         return jsonify({"error": "Unable to load work orders", "message": str(error)}), 500
 
-
 @app.post("/api/work-orders")
 def create_work_order():
     payload = request.get_json(silent=True) or {}
+
     vehicle_id = payload.get("vehicle_id")
-
-    if vehicle_id is None:
-        return jsonify({"error": "vehicle_id is required"}), 400
-
-    try:
-        vehicle_id = int(vehicle_id)
-    except (TypeError, ValueError):
-        return jsonify({"error": "vehicle_id must be an integer"}), 400
-
-    source_order_id = payload.get("source_order_id") or f"API-{uuid.uuid4().hex[:10].upper()}"
+    fault_type_id = payload.get("fault_type_id")
+    fault_level_id = payload.get("fault_level_id")
+    service_id = payload.get("service_id")
+    assigned_technician_id = payload.get("assigned_technician_id")
+    agreed_fee = payload.get("agreed_fee")
+    source_order_id = payload.get("source_order_id")
     opened_at = payload.get("opened_at")
+    promised_at = payload.get("promised_at")
     process_hours = payload.get("process_hours")
     parts_wait_hours = payload.get("parts_wait_hours", 0)
     parts_ready = payload.get("parts_ready", True)
     peak_period = payload.get("peak_period", False)
     notes = payload.get("notes")
 
+    if vehicle_id is None:
+        return jsonify({"error": "vehicle_id is required"}), 400
+
+    if (
+        (fault_type_id is None and fault_level_id is not None)
+        or (fault_type_id is not None and fault_level_id is None)
+    ):
+        return jsonify({
+            "error": "fault_type_id and fault_level_id must be provided together"
+        }), 400
+
+    if service_id is not None and agreed_fee is None:
+        return jsonify({
+            "error": "agreed_fee is required when service_id is provided"
+        }), 400
+
+    try:
+        vehicle_id = int(vehicle_id)
+
+        if fault_type_id is not None:
+            fault_type_id = int(fault_type_id)
+            fault_level_id = int(fault_level_id)
+
+        if service_id is not None:
+            service_id = int(service_id)
+
+        if assigned_technician_id is not None:
+            assigned_technician_id = int(assigned_technician_id)
+
+    except (TypeError, ValueError):
+        return jsonify({
+            "error": "IDs must be valid integers"
+        }), 400
+
+    source_order_id = (
+        source_order_id
+        or f"API-{uuid.uuid4().hex[:10].upper()}"
+    )
+
     try:
         with get_connection() as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+
                 cursor.execute(
                     """
                     SELECT vehicle_id
                     FROM auto_repair.vehicle
                     WHERE vehicle_id = %s;
                     """,
-                    (vehicle_id,),
+                    (vehicle_id,)
                 )
+
                 if cursor.fetchone() is None:
-                    return jsonify({"error": "Vehicle not found"}), 404
+                    return jsonify({
+                        "error": "Vehicle not found"
+                    }), 404
 
                 cursor.execute(
                     """
@@ -499,6 +670,7 @@ def create_work_order():
                         source_order_id,
                         vehicle_id,
                         opened_at,
+                        promised_at,
                         process_hours,
                         parts_ready,
                         parts_wait_hours,
@@ -509,26 +681,34 @@ def create_work_order():
                         %s,
                         %s,
                         COALESCE(%s::timestamptz, CURRENT_TIMESTAMP),
+                        %s::timestamptz,
                         %s,
                         %s,
                         %s,
                         %s,
                         %s
                     )
-                    RETURNING work_order_id, source_order_id, opened_at;
+                    RETURNING
+                        work_order_id,
+                        source_order_id,
+                        opened_at,
+                        promised_at;
                     """,
                     (
                         source_order_id,
                         vehicle_id,
                         opened_at,
+                        promised_at,
                         process_hours,
                         parts_ready,
                         parts_wait_hours,
                         peak_period,
                         notes,
-                    ),
+                    )
                 )
+
                 work_order = cursor.fetchone()
+                work_order_id = work_order["work_order_id"]
 
                 cursor.execute(
                     """
@@ -537,17 +717,66 @@ def create_work_order():
                         status,
                         notes
                     )
-                    VALUES (%s, 'received', 'Work order created through API');
+                    VALUES (
+                        %s,
+                        'received',
+                        'Work order created through API'
+                    );
                     """,
-                    (work_order["work_order_id"],),
+                    (work_order_id,)
                 )
+
+                if fault_type_id is not None:
+                    cursor.execute(
+                        """
+                        INSERT INTO auto_repair.work_order_fault (
+                            work_order_id,
+                            fault_type_id,
+                            fault_level_id
+                        )
+                        VALUES (%s, %s, %s);
+                        """,
+                        (
+                            work_order_id,
+                            fault_type_id,
+                            fault_level_id,
+                        )
+                    )
+
+                if service_id is not None:
+                    cursor.execute(
+                        """
+                        INSERT INTO auto_repair.work_order_service (
+                            work_order_id,
+                            service_id,
+                            assigned_technician_id,
+                            actual_labor_hours,
+                            agreed_fee
+                        )
+                        VALUES (%s, %s, %s, %s, %s);
+                        """,
+                        (
+                            work_order_id,
+                            service_id,
+                            assigned_technician_id,
+                            None,
+                            agreed_fee,
+                        )
+                    )
 
             connection.commit()
 
-        return jsonify(work_order), 201
-    except Exception as error:
-        return jsonify({"error": "Unable to create work order", "message": str(error)}), 500
+        return jsonify({
+            "message": "Work order created successfully",
+            "work_order": work_order,
+            "status": "received"
+        }), 201
 
+    except Exception as error:
+        return jsonify({
+            "error": "Unable to create work order",
+            "message": str(error)
+        }), 500
 
 @app.get("/api/work-orders/<source_order_id>")
 def get_work_order(source_order_id):
